@@ -99,21 +99,26 @@ MENTION_COMMAND_ALIASES: Dict[str, str] = {
     "audit_aa": "audit.alliance",
     "baseball": "baseball.top_teams",
     "beige": "war.beige_watch",
+    "city_purchases": "nation.city_purchases",
     "citycost": "core.city_cost",
     "compare": "war.compare_nations",
     "corp": "corps.profile",
     "corps": "corps.market_overview",
     "extended": "nation.extended",
+    "high_mil": "war.targets_high_mil",
     "history": "market.price_history",
     "imf": "imf.econ_indicators",
     "infra": "core.infra_cost",
     "land": "core.land_cost",
     "mmr": "war.nation_mmr",
+    "nuke_targets": "war.nuke_targets",
+    "nuketargets": "war.nuke_targets",
     "profit": "market.production_profit",
     "rankings": "nation.ranking",
     "spread": "market.spread",
     "spy": "war.spy_odds",
     "targets": "war.targets",
+    "tiering": "war.coalition_tiering",
     "trade": "market.trade_estimate",
     "un": "un.public_overview",
     "vwap": "market.vwap_prices",
@@ -610,8 +615,8 @@ def parse_build_generate_args(
                     return None, "Mode must be one of `war`, `econ`, or `balanced`."
                 mode = low
             elif k == "mmr":
-                if not _MMR_RE.match(v):
-                    return None, "MMR must use `B/F/H/D` format (e.g. `5/5/5/3`)."
+                if not (_MMR_RE.match(v) or (len(v) == 4 and v.isdigit()) or v.lower() == "any"):
+                    return None, "MMR must use `B/F/H/D` (`5/5/5/3`), 4 digits (`5553`), or `any`."
                 mmr = v
             elif k == "land":
                 parsed_l = _parse_int_token(v)
@@ -625,7 +630,14 @@ def parse_build_generate_args(
         low = tok.lower()
         if low in VALID_BUILD_MODES:
             mode = low
-        elif _MMR_RE.match(tok):
+        elif _MMR_RE.match(tok) or low == "any" or (
+            mmr is None
+            and infra_set
+            and len(tok) == 4
+            and tok.isdigit()
+            and not tok.endswith("00")
+            and all(int(ch) <= cap for ch, cap in zip(tok, (5, 5, 5, 3)))
+        ):
             mmr = tok
         else:
             num = _parse_int_token(tok)
@@ -1101,14 +1113,24 @@ def build_city_generate_embed(data: Mapping[str, Any]) -> discord.Embed:
     metrics = data.get("metrics") or {}
     buildings = data.get("buildings") or {}
     import_json = str(data.get("import_json") or "").strip()
+    eval_summary = str(data.get("evaluated_summary") or "").strip()
+    if not eval_summary and data.get("evaluated_count"):
+        eval_summary = f"Evaluated {int(data['evaluated_count']):,} valid builds"
+    top_alts = list(data.get("top_alternatives") or [])
 
-    embed = discord.Embed(
-        title=f"City Build Plan — {infra} Infra ({mode} • MMR {mmr})",
-        description=(
+    desc_lines = [
+        (
             f"Slots: **{int(slots.get('used') or 0)}/{int(slots.get('max') or 0)}** | "
             f"Land: `{land}` | Power: `{_fmt_num(metrics.get('power_capacity'))}` "
             f"({'OK' if metrics.get('powered') else 'LOW'})"
-        ),
+        )
+    ]
+    if eval_summary:
+        desc_lines.append(f"**{eval_summary}** • Best overall shown below.")
+
+    embed = discord.Embed(
+        title=f"City Build Plan — {infra} Infra ({mode} • MMR {mmr})",
+        description="\n".join(desc_lines),
         color=EMBED_COLOR_SUCCESS if metrics.get("powered") else EMBED_COLOR_WARNING,
     )
     embed.add_field(
@@ -1123,23 +1145,55 @@ def build_city_generate_embed(data: Mapping[str, Any]) -> discord.Embed:
         ),
         inline=False,
     )
+    net_inc = metrics.get("net_income_usd")
+    net_cash = metrics.get("net_cash_income_usd")
+    res_val = metrics.get("resource_net_value_usd")
+    upkeep_note = (
+        f" (incl. {data.get('military_upkeep_mode', 'peace')} mil upkeep)"
+        if data.get("military_upkeep_included")
+        else " (before mil upkeep)"
+    )
+    econ_lines = []
+    if net_inc is not None:
+        econ_lines.append(f"Net Income/Day: **{_fmt_usd(net_inc)}**{upkeep_note}")
+    if net_cash is not None and res_val is not None:
+        econ_lines.append(
+            f"Net Cash: `{_fmt_usd(net_cash)}` | Resources: `{_fmt_usd(res_val)}`"
+        )
+    econ_lines.append(
+        f"Commerce: `{_fmt_num(metrics.get('commerce_pct'), 1)}%` | "
+        f"Pollution: `{_fmt_num(metrics.get('pollution'), 1)}` | "
+        f"Crime: `{_fmt_num(metrics.get('crime_pct'), 2)}%` | "
+        f"Disease: `{_fmt_num(metrics.get('disease_pct'), 2)}%`"
+    )
+    econ_lines.append(
+        f"Build Cost: `{_fmt_usd(metrics.get('build_cost_usd'))}` | "
+        f"Imp Upkeep/Day: `{_fmt_usd(metrics.get('daily_upkeep_usd'))}`"
+    )
     embed.add_field(
-        name="Estimated Metrics",
-        value=(
-            f"Commerce: `{_fmt_num(metrics.get('commerce_pct'), 1)}%` | "
-            f"Pollution: `{_fmt_num(metrics.get('pollution'), 1)}`\n"
-            f"Crime: `{_fmt_num(metrics.get('crime_pct'), 2)}%` | "
-            f"Disease: `{_fmt_num(metrics.get('disease_pct'), 2)}%`\n"
-            f"Build Cost: `{_fmt_usd(metrics.get('build_cost_usd'))}` | "
-            f"Upkeep/Day: `{_fmt_usd(metrics.get('daily_upkeep_usd'))}`"
-        ),
+        name="Estimated Net Income & Metrics",
+        value="\n".join(econ_lines)[:1024],
         inline=False,
     )
     embed.add_field(
-        name="Improvements",
+        name="Best Build Improvements",
         value=_format_buildings_summary(buildings)[:1024],
         inline=False,
     )
+    if len(top_alts) > 1:
+        alt_lines = []
+        for alt in top_alts[:5]:
+            rank = int(alt.get("rank") or 0)
+            focus = str(alt.get("focus") or "Alternative")
+            inc = _fmt_usd(alt.get("net_income_usd"))
+            delta = float(alt.get("delta_vs_best_usd") or 0.0)
+            delta_str = "best" if rank == 1 else f"{delta:+,.0f}/d"
+            alt_lines.append(f"`#{rank}` **{focus}** — `{inc}/d` ({delta_str})")
+        embed.add_field(
+            name="Top Alternatives",
+            value="\n".join(alt_lines)[:1024],
+            inline=False,
+        )
     if import_json:
         embed.add_field(
             name="P&W Bulk Import JSON",
@@ -1266,6 +1320,53 @@ def build_city_presets_embed(data: Mapping[str, Any]) -> discord.Embed:
         )
         embed.add_field(name=f"`{name}` — {title}"[:256], value=val[:1024], inline=False)
     embed.set_footer(text="Holly Public • ddtools.com.br • city.build_presets")
+    return embed
+
+
+def build_nuke_targets_embed(data: Mapping[str, Any]) -> discord.Embed:
+    """Render `war.nuke_targets` payload into a concise tactical Discord embed."""
+    sort_by = str(data.get("sort_by") or "nuke").upper()
+    w_range = data.get("war_range") or {}
+    targets = list(data.get("targets") or [])
+    guiding = "Yes (+20%)" if data.get("has_guiding_satellite") else "No"
+
+    embed = discord.Embed(
+        title=f"Top {sort_by} Targets — Expected Infra Rebuild Damage",
+        description=(
+            f"War Range: `{_fmt_num(w_range.get('offensive_min'), 0)}` – "
+            f"`{_fmt_num(w_range.get('offensive_max'), 0)}` | "
+            f"Guiding Sat: `{guiding}` | Found: **{len(targets)}**"
+        ),
+        color=EMBED_COLOR_PRIMARY,
+    )
+    if not targets:
+        embed.add_field(
+            name="No Targets",
+            value="No eligible targets matched the range and treaty filters.",
+            inline=False,
+        )
+    else:
+        lines = []
+        for idx, t in enumerate(targets[:10], start=1):
+            aa = f" [{t['alliance_acronym']}]" if t.get("alliance_acronym") else ""
+            def_flags = []
+            if t.get("has_vds"):
+                def_flags.append("VDS")
+            if t.get("has_iron_dome"):
+                def_flags.append("ID")
+            flag_str = f" ({'/'.join(def_flags)})" if def_flags else ""
+            dmg_key = (
+                "expected_missile_damage_usd"
+                if sort_by == "MISSILE"
+                else "expected_nuke_damage_usd"
+            )
+            lines.append(
+                f"`#{idx}` **{t.get('nation_name')}**{aa} (`#{t.get('id')}`) — "
+                f"**{_fmt_usd(t.get(dmg_key))}** | Max Infra `{_fmt_num(t.get('max_infra'), 0)}` "
+                f"| `{t.get('num_cities')}c` | Def `{t.get('defensive_wars')}/3`{flag_str}"
+            )
+        embed.add_field(name="Ranked Targets", value="\n".join(lines)[:1024], inline=False)
+    embed.set_footer(text="Holly Public • ddtools.com.br • war.nuke_targets")
     return embed
 
 
@@ -1621,6 +1722,8 @@ def build_generic_command_embed(
         return build_city_validate_embed(safe)
     if command_name == "city.build_presets" and isinstance(safe, Mapping):
         return build_city_presets_embed(safe)
+    if command_name == "war.nuke_targets" and isinstance(safe, Mapping):
+        return build_nuke_targets_embed(safe)
 
     if isinstance(safe, Mapping) and safe.get("found") is False:
         return _error_embed(
@@ -1804,6 +1907,14 @@ class HollyPublicBot(commands.Bot):
         if parse_err:
             self.sarcasm.record_error(user_id, channel_id)
             return _error_embed("Invalid Command Arguments", parse_err), False
+
+        if (
+            clean_cmd == "war.coalition_tiering"
+            and pos_args
+            and "alliances" not in kw_args
+        ):
+            kw_args["alliances"] = pos_args
+            pos_args = []
 
         try:
             res = await self.api.execute_command(
